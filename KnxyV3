@@ -69,7 +69,6 @@ local UIS = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
 local plr = Players.LocalPlayer
 
--- generation guard: lets a re-exec kill every loop/signal from the old run
 local ALIVE = true
 local CONNS = {}
 local function track(conn)
@@ -82,17 +81,15 @@ local autoEquipEnabled = true
 local autoShot = false
 local wallCheck = true
 local shotTeamCheck = true
-local waitRoundStart = true -- MVSD freezes you ~5s before the duel is live
+local waitRoundStart = true
 local killAura = false
 local AURA_RANGE = 60
 local BALAS_POR_ENEMIGO = 1
 
--- Auto Kill is ONE toggle. Shot pacing is read from the round you are in,
--- so it always fits the match and there is nothing to pick by hand.
-local KILL_DELAYS = { [1] = 0, [2] = 0.1, [3] = 0.2, [4] = 0.35 }
-local DEFAULT_KILL_DELAY = 0.1
+-- shot pacing per match size
+local KILL_DELAYS = { [1] = 0.05, [2] = 0.05, [3] = 0.05, [4] = 0.07 }
+local DEFAULT_KILL_DELAY = 0.05
 
--- "1v1" / "2v2" / "Match: 3v3" / "4" -> 1..4. Anything unusable returns nil.
 local function matchSize(raw)
 	if raw == nil or raw == false then return nil end
 	local s = tostring(raw)
@@ -105,8 +102,6 @@ local function matchSize(raw)
 	return nil
 end
 
--- Fallback when the Match attribute isn't a readable size: count the players
--- sharing my Match (1 enemy = 1v1, 2 = 2v2, ...).
 local function enemiesInMatch()
 	local m = plr:GetAttribute("Match")
 	if m == nil or m == false or m == "" then return nil end
@@ -123,7 +118,6 @@ local function killDelay()
 	return KILL_DELAYS[math.clamp(size, 1, 4)] or DEFAULT_KILL_DELAY
 end
 
--- Auto Shot is independent from Auto Kill and paces itself.
 local autoShotDelay = 0.1
 
 local killKeyEnabled = false
@@ -152,7 +146,6 @@ local gunNoCooldown = false
 local knifeNoCooldown = false
 local dashNoCooldown = false
 
--- remember the real lighting so turning Fullbright off restores it
 local fbOriginal = {
 	Brightness = Lighting.Brightness,
 	ClockTime = Lighting.ClockTime,
@@ -179,7 +172,6 @@ local function applyFullbright(on)
 end
 applyFullbright(true)
 
--- noclip remembers real collision so turning it off restores the floor
 local function applyNoclip()
 	local c = plr.Character
 	if not c then return end
@@ -446,8 +438,6 @@ local function findGunInBackpack()
 	return nil
 end
 
--- Waits for the backpack to replicate, equips, verifies the tool actually
--- moved into the character, and retries. Returns the held Tool or nil.
 local function autoEquipGun(timeout)
 	timeout = timeout or 2
 
@@ -510,16 +500,12 @@ local function getGunCooldown(tool)
 	return best
 end
 
--- nil Team (no teams in the game) made everyone look like a teammate.
--- Only real matches count.
 local function isTeammate(p)
 	local a = p and p.Team
 	local b = plr.Team
 	return a ~= nil and b ~= nil and a == b
 end
 
--- MVSD anchors HumanoidRootPart during the pre-round freeze (~5s). Bullets
--- fired then are wasted, so Auto Kill waits for the root to be unanchored.
 local function roundIsLive(root)
 	if not waitRoundStart then return true end
 	return root ~= nil and not root.Anchored
@@ -736,7 +722,6 @@ local function killNearest()
 	end
 end
 
--- match start only pre-equips the gun; it never kills by itself
 local function matchLive()
 	local m = plr:GetAttribute("Match")
 	return m ~= nil and m ~= false and m ~= ""
@@ -750,7 +735,6 @@ local function releaseGun()
 	if not autoKill and not killAura then unequipGun() end
 end
 
--- one driver, reads the toggles every tick
 task.spawn(function()
 	while ALIVE do
 		local busy = false
@@ -1761,614 +1745,6 @@ espTab:Paragraph({
 	Desc = "ESP is fully client-side. Team Check hides teammates, Match Check activates ESP automatically when a match starts.",
 })
 
--- ===== AUTO QUEUE (FIXED) =====
--- Opponent-driven: find the pad another player is standing on and walk to the
--- partner pad on the far side of it. Pairing has PRIORITY over "already
--- standing on a pad", and walking uses MoveTo + facing + stall detection so
--- it can't stall in place.
-local autoQueue = false
-local queueStay = 5
-local queueGen = 0
-local queueMode = "Auto"
-local queueStatus = "off"
-local queueClipSaved = {}
-
-local QUEUE_POLL = 0.25
-local CLUSTER_DIST = 4
-local PAD_REFRESH = 2
-local WALK_SPEED = 26
-local RING_MODES = { "1v1", "2v2", "3v3", "4v4" }
-
-local function qlog(...)
-	print("[Knxy][Queue]", ...)
-end
-
-local function stopWalk()
-	pcall(function()
-		local h = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
-		local r = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
-		if h and r then h:MoveTo(r.Position) end
-	end)
-end
-
--- noclip that lives only for the walk to the pad
-local function queueNoclipOn()
-	local char = plr.Character
-	if not char then return end
-	for _, p in ipairs(char:GetDescendants()) do
-		if p:IsA("BasePart") then
-			if queueClipSaved[p] == nil then queueClipSaved[p] = p.CanCollide end
-			p.CanCollide = false
-		end
-	end
-end
-
-local function queueNoclipOff()
-	local char = plr.Character
-	if char then
-		for _, p in ipairs(char:GetDescendants()) do
-			if p:IsA("BasePart") then
-				local v = queueClipSaved[p]
-				p.CanCollide = (v == nil) and true or v
-			end
-		end
-	end
-	queueClipSaved = {}
-end
-
-local function myPos()
-	local r = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
-	return r and r.Position or nil
-end
-
-local function flatDist(a, b)
-	return math.sqrt((a.X - b.X) ^ 2 + (a.Z - b.Z) ^ 2)
-end
-
-local function lobbyRoot()
-	return Workspace:FindFirstChild("Lobby")
-end
-
-local function duelRingGroup()
-	local l = lobbyRoot()
-	local g = l and l:FindFirstChild("DuelRingsGroup", true)
-	if g then return g end
-	return Workspace:FindFirstChild("DuelRingsGroup", true)
-end
-
-local function ringModeOf(ring)
-	local n = ring.Name:lower()
-	for _, k in ipairs(RING_MODES) do
-		if n:find(k, 1, true) then return k end
-	end
-	return nil
-end
-
-local function ringCandidates()
-	local out, seen = {}, {}
-	local function add(r)
-		if r and not seen[r] then
-			seen[r] = true
-			table.insert(out, r)
-		end
-	end
-
-	local group = duelRingGroup()
-	if group then
-		for _, d in ipairs(group:GetChildren()) do
-			if d:IsA("Model") or d:IsA("Folder") then add(d) end
-		end
-	end
-
-	local l = lobbyRoot()
-	if l then
-		for _, d in ipairs(l:GetDescendants()) do
-			if (d:IsA("Model") or d:IsA("Folder")) and d.Name:lower():find("ring", 1, true) then
-				add(d)
-			end
-		end
-		for _, d in ipairs(l:GetChildren()) do
-			if d:IsA("Model") or d:IsA("Folder") then add(d) end
-		end
-	end
-	return out
-end
-
-local function ringInfo(ring)
-	if not ring then return nil end
-	local ok, cf, size = pcall(function() return ring:GetBoundingBox() end)
-	if ok and cf and size then
-		return { center = cf.Position, size = size }
-	end
-	local okP, pivot = pcall(function() return ring:GetPivot() end)
-	if okP and pivot then
-		return { center = pivot.Position, size = Vector3.new(30, 10, 30) }
-	end
-	return nil
-end
-
-local function nearestRingInfo(pos)
-	if not pos then return nil end
-	local best, bestD = nil, math.huge
-	for _, ring in ipairs(ringCandidates()) do
-		local info = ringInfo(ring)
-		if info and info.size.X <= 300 and info.size.Z <= 300 then
-			local d = (info.center - pos).Magnitude
-			if d < bestD then best, bestD = info, d end
-		end
-	end
-	return best
-end
-
--- pads: parts whose name says pad/stand/..., else flat plates. Scanned across
--- the workspace every couple of seconds and clustered.
-local PAD_HINTS = { "pad", "stand", "queue", "spot", "wait", "circle" }
-
-local function namedPad(part)
-	local n = part.Name:lower()
-	for _, k in ipairs(PAD_HINTS) do
-		if n:find(k, 1, true) then return true end
-	end
-	return false
-end
-
-local function cluster(list)
-	local out = {}
-	for _, e in ipairs(list) do
-		local merged = false
-		for _, c in ipairs(out) do
-			if (c.pos - e.pos).Magnitude <= CLUSTER_DIST then
-				c.pos = (c.pos * c.n + e.pos) / (c.n + 1)
-				c.n += 1
-				merged = true
-				break
-			end
-		end
-		if not merged then
-			table.insert(out, { part = e.part, pos = e.pos, n = 1 })
-		end
-	end
-	return out
-end
-
-local padCache = {}
-local padCacheAt = 0
-
-local function rebuildPadCache()
-	local named, flat = {}, {}
-	local me = myPos()
-	local myY = me and me.Y or 0
-
-	for _, d in ipairs(Workspace:GetDescendants()) do
-		if d:IsA("BasePart") then
-			local s = d.Size
-			if s.X >= 3 and s.Z >= 3 and s.X <= 30 and s.Z <= 30 and s.Y <= 6 then
-				if namedPad(d) then
-					table.insert(named, { part = d, pos = d.Position })
-				elseif s.Y <= 2.5 and d.Transparency < 0.95
-					and math.abs(d.Position.Y - myY) <= 25 then
-					table.insert(flat, { part = d, pos = d.Position })
-				end
-			end
-		end
-	end
-
-	if #named < 2 and #flat > 0 then
-		local rings = {}
-		for _, r in ipairs(ringCandidates()) do
-			local info = ringInfo(r)
-			if info and info.size.X <= 300 and info.size.Z <= 300 then
-				table.insert(rings, info)
-			end
-		end
-		if #rings > 0 then
-			local nearRing = {}
-			for _, pad in ipairs(flat) do
-				for _, info in ipairs(rings) do
-					if (pad.pos - info.center).Magnitude <= math.max(info.size.X, info.size.Z) * 0.5 + 20 then
-						table.insert(nearRing, pad)
-						break
-					end
-				end
-			end
-			if #nearRing >= 2 then flat = nearRing end
-		end
-	end
-
-	local list = (#named >= 2) and cluster(named) or cluster(flat)
-	padCache = list
-	qlog(("pad cache: %d named, %d flat -> %d pads"):format(#named, #flat, #list))
-end
-
-local function padsOnMap()
-	if os.clock() - padCacheAt >= PAD_REFRESH then
-		padCacheAt = os.clock()
-		pcall(rebuildPadCache)
-	end
-	return padCache
-end
-
-local function padRadius(pad)
-	local s = pad.part and pad.part.Size or Vector3.new(8, 1, 8)
-	return math.max(4, math.max(s.X, s.Z) * 0.55)
-end
-
-local function standingOn(pad, p)
-	local c = p.Character
-	local h = c and c:FindFirstChildOfClass("Humanoid")
-	local r = c and c:FindFirstChild("HumanoidRootPart")
-	if not (h and r and h.Health > 0) then return false end
-	if math.abs(r.Position.Y - pad.pos.Y) > 8 then return false end
-	return flatDist(r.Position, pad.pos) <= padRadius(pad)
-end
-
-local function padTakenByOther(pad)
-	for _, p in ipairs(Players:GetPlayers()) do
-		if p ~= plr and standingOn(pad, p) then return true end
-	end
-	return false
-end
-
-local function enemyOnPad(pads)
-	local best, bestD = nil, math.huge
-	for _, pad in ipairs(pads) do
-		for _, p in ipairs(Players:GetPlayers()) do
-			if p ~= plr and standingOn(pad, p) then
-				local r = p.Character.HumanoidRootPart.Position
-				local d = (pad.pos - r).Magnitude
-				if d < bestD then
-					best, bestD = { pad = pad, enemy = p, enemyPos = r }, d
-				end
-			end
-		end
-	end
-	return best
-end
-
-local function pickOpposite(cands, enemyPos, basePos)
-	local best, bestD = nil, -1
-	for _, pad in ipairs(cands) do
-		local dBase = (pad.pos - basePos).Magnitude
-		local dEnemy = (pad.pos - enemyPos).Magnitude
-		-- raised to 120: the opposite pad can legitimately be further than 70
-		-- studs away on bigger rings
-		if dBase >= 5 and dBase <= 120 and dEnemy >= 6 then
-			if dEnemy > bestD then best, bestD = pad, dEnemy end
-		end
-	end
-	return best
-end
-
-local function nearestPad(list, pos)
-	if not pos then return list[1] end
-	local best, bestD = nil, math.huge
-	for _, pad in ipairs(list) do
-		local d = (pad.pos - pos).Magnitude
-		if d < bestD then best, bestD = pad, d end
-	end
-	return best
-end
-
-local function filterMode(pads)
-	if queueMode == "Auto" then return pads end
-
-	local want = queueMode:lower()
-	local info = nil
-	for _, ring in ipairs(ringCandidates()) do
-		if ringModeOf(ring) == want then
-			info = ringInfo(ring)
-			if info then break end
-		end
-	end
-	if not info then return pads end
-
-	local kept = {}
-	local reach = math.max(info.size.X, info.size.Z) * 0.5 + 30
-	for _, pad in ipairs(pads) do
-		if (pad.pos - info.center).Magnitude <= reach then table.insert(kept, pad) end
-	end
-	return (#kept >= 2) and kept or pads
-end
-
--- FIXED WALK: MoveTo for pathing + CFrame nudge as enforcer, facing the pad,
--- with stall detection so physics fighting can't leave us walking in place
-local function walkToPad(target, timeout)
-	local t0 = os.clock()
-	local arrived = false
-	local wantY = target.pos.Y + 2.5
-	local lastPos = nil
-	local stallTicks = 0
-
-	queueNoclipOn()
-
-	while ALIVE and autoQueue and os.clock() - t0 < timeout do
-		local c = plr.Character
-		local h = c and c:FindFirstChildOfClass("Humanoid")
-		local r = c and c:FindFirstChild("HumanoidRootPart")
-		if not (h and r) or h.Health <= 0 then break end
-
-		local dx = target.pos.X - r.Position.X
-		local dz = target.pos.Z - r.Position.Z
-		local d = math.sqrt(dx * dx + dz * dz)
-		if d <= 2.5 then
-			arrived = true
-			break
-		end
-
-		-- stall detection: if we haven't moved, escalate the step size
-		if lastPos and (r.Position - lastPos).Magnitude < 0.05 then
-			stallTicks += 1
-		else
-			stallTicks = 0
-		end
-		lastPos = r.Position
-		local boost = stallTicks > 5 and 3 or (stallTicks > 2 and 2 or 1)
-
-		-- face the pad, then move
-		local flat = Vector3.new(target.pos.X, r.Position.Y, target.pos.Z)
-		h:MoveTo(flat)
-		r.CFrame = CFrame.lookAt(r.Position, flat)
-
-		local dir = Vector3.new(dx / d, 0, dz / d)
-		local stepDist = math.min(d, WALK_SPEED * 0.05 * boost)
-		r.CFrame = CFrame.new(r.Position + dir * stepDist) * (r.CFrame - r.Position)
-
-		-- vertical snap toward pad height
-		local dy = wantY - r.Position.Y
-		if math.abs(dy) > 0.5 then
-			r.Position += Vector3.new(0, math.clamp(dy, -1.5, 1.5), 0)
-		end
-
-		task.wait(0.05)
-	end
-
-	queueNoclipOff()
-
-	if arrived then
-		pcall(function()
-			local h = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
-			local r = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
-			if h and r then
-				h:MoveTo(Vector3.new(target.pos.X, target.pos.Y + 2.5, target.pos.Z))
-			end
-		end)
-	end
-
-	return arrived
-end
-
--- anyone waiting in the lobby (not in a match), nearest to me
-local function lobbyPlayer()
-	local me = myPos()
-	local best, bestD = nil, math.huge
-	for _, p in ipairs(Players:GetPlayers()) do
-		if p ~= plr then
-			local c = p.Character
-			local h = c and c:FindFirstChildOfClass("Humanoid")
-			local r = c and c:FindFirstChild("HumanoidRootPart")
-			if h and r and h.Health > 0 then
-				local m = p:GetAttribute("Match")
-				if m == nil or m == false or m == "" then
-					local d = me and (r.Position - me).Magnitude or 0
-					if d < bestD then
-						best, bestD = { enemy = p, pos = r.Position }, d
-					end
-				end
-			end
-		end
-	end
-	return best
-end
-
--- point on the opposite side of the ring centre from pos
-local function mirrorSpot(pos)
-	local info = nearestRingInfo(pos)
-	if not info then return nil end
-	local dir = pos - info.center
-	if dir.Magnitude < 1 then dir = Vector3.new(1, 0, 0) end
-	return info.center - dir.Unit * math.max(10, dir.Magnitude)
-end
-
--- FIXED TICK: pairing first, "standing on a pad" only counts as queued when
--- nobody else is waiting
-local function queueTick()
-	if matchLive() then
-		queueStatus = "in a match"
-		return 1
-	end
-
-	local pads = filterMode(padsOnMap())
-
-	-- PAIRING FIRST: if another player is standing on a pad, we go to the
-	-- pad opposite them, even if we're already standing on some other pad.
-	local taken = enemyOnPad(pads)
-	if taken then
-		local partner = pickOpposite(pads, taken.enemyPos, taken.pad.pos)
-		if partner then
-			if standingOn(partner, plr) then
-				queueStatus = "queued opposite " .. taken.enemy.Name
-				return 1
-			end
-			queueStatus = "walking to the pad opposite " .. taken.enemy.Name
-			if walkToPad(partner, 20) then
-				queueStatus = "queued — staying " .. queueStay .. "s"
-				task.wait(queueStay)
-				return 1
-			end
-			queueStatus = "retrying (opposite pad)"
-			return 0.5
-		end
-
-		-- pads not detected under them: mirror across the ring centre
-		local spot = mirrorSpot(taken.enemyPos)
-		if spot then
-			local target = { part = taken.pad.part, pos = spot }
-			queueStatus = "walking to the other side of " .. taken.enemy.Name
-			if walkToPad(target, 20) then
-				queueStatus = "queued — staying " .. queueStay .. "s"
-				task.wait(queueStay)
-				return 1
-			end
-			queueStatus = "retrying (mirror)"
-			return 0.5
-		end
-	end
-
-	-- no enemy waiting: if we're on a free pad, we're queued, stay there
-	for _, pad in ipairs(pads) do
-		if standingOn(pad, plr) then
-			queueStatus = "standing on " .. pad.part.Name
-			return 1
-		end
-	end
-
-	-- otherwise walk to the nearest free pad
-	local target, why
-	if #pads > 0 then
-		local free = {}
-		for _, pad in ipairs(pads) do
-			if not padTakenByOther(pad) then table.insert(free, pad) end
-		end
-		target = nearestPad(free, myPos()) or nearestPad(pads, myPos())
-		why = "the nearest free pad"
-	end
-
-	if not target then
-		local other = lobbyPlayer()
-		if other then
-			local spot = mirrorSpot(other.pos)
-			if spot then
-				target = { part = nil, pos = spot }
-				why = "the other side of " .. other.enemy.Name
-			end
-		end
-	end
-
-	if not target then
-		queueStatus = (#pads == 0) and "no pads found" or "no pad to stand on"
-		return 1.5
-	end
-
-	queueStatus = "walking to " .. why
-	if walkToPad(target, 20) then
-		queueStatus = "queued — staying " .. queueStay .. "s"
-		task.wait(queueStay)
-		return 1
-	end
-	queueStatus = "retrying"
-	return 0.5
-end
-
-local function startAutoQueue()
-	queueGen += 1
-	local gen = queueGen
-	qlog("started (" .. queueMode .. ")")
-	task.spawn(function()
-		while ALIVE and autoQueue and queueGen == gen do
-			local ok, waitTime = pcall(queueTick)
-			if not ok then
-				queueStatus = "error: " .. tostring(waitTime)
-				waitTime = 1
-			end
-			if not autoQueue or queueGen ~= gen then break end
-			task.wait(math.max(0.1, tonumber(waitTime) or QUEUE_POLL))
-		end
-	end)
-end
-
-local queueTab = Window:Tab({ Title = "Auto Queue", Icon = "users" })
-
-queueTab:Section({ Title = "Auto Find Match" })
-
-queueTab:Toggle({
-	Title = "Auto Find Match",
-	Value = false,
-	Callback = function(v)
-		autoQueue = v
-		if v then
-			startAutoQueue()
-		else
-			queueGen += 1
-			stopWalk()
-			pcall(queueNoclipOff)
-			queueStatus = "off"
-			qlog("stopped")
-		end
-	end,
-})
-
-queueTab:Dropdown({
-	Title = "Ring",
-	Value = "Auto",
-	Values = { "Auto", "1v1", "2v2", "3v3", "4v4" },
-	Callback = function(v)
-		queueMode = v
-		qlog("ring set to " .. tostring(v))
-	end,
-})
-
-queueTab:Slider({
-	Title = "Stays on Pad (seconds)",
-	Value = { Min = 1, Max = 30, Default = 5, Increment = 1 },
-	Callback = function(v) queueStay = tonumber(v) or 5 end,
-})
-
-queueTab:Section({ Title = "Manual" })
-
-queueTab:Button({
-	Title = "Queue Once",
-	Callback = function()
-		if autoQueue then return end
-		task.spawn(function()
-			autoQueue = true
-			local ok, waitTime = pcall(queueTick)
-			if not ok then queueStatus = "error: " .. tostring(waitTime) end
-			autoQueue = false
-		end)
-	end,
-})
-
-queueTab:Button({
-	Title = "Show Queue Pads Found",
-	Callback = function()
-		padCacheAt = 0
-		local pads = padsOnMap()
-		if #pads == 0 then
-			queueStatus = "no pads found"
-			qlog("no pad-like parts in Workspace")
-			return
-		end
-		local lines = {}
-		for i, pad in ipairs(pads) do
-			local s = pad.part and pad.part.Size or Vector3.new()
-			table.insert(lines, ("%d: %s %s size %.0fx%.0f"):format(
-				i, pad.part and pad.part.Name or "?", tostring(pad.pos), s.X, s.Z
-			))
-		end
-		queueStatus = lines[1]
-		qlog(table.concat(lines, " || "))
-	end,
-})
-
-queueTab:Section({ Title = "Status" })
-
-local queuePara = queueTab:Paragraph({
-	Title = "State",
-	Desc = "Off.",
-})
-
-task.spawn(function()
-	while ALIVE do
-		task.wait(0.25)
-		pcall(function()
-			if queuePara and queuePara.SetDesc then
-				queuePara:SetDesc((autoQueue and "Status: " or "Off. Last: ") .. queueStatus
-					.. "   |   " .. queueMode)
-			end
-		end)
-	end
-end)
-
 local miscTab = Window:Tab({ Title = "Misc", Icon = "wrench" })
 
 miscTab:Section({ Title = "Auto Booster" })
@@ -2534,10 +1910,6 @@ getgenv().Knxy_Unload = function()
 	autoShot = false
 	killAura = false
 	autoTradeAll = false
-	autoQueue = false
-	queueGen += 1
-	pcall(stopWalk)
-	pcall(queueNoclipOff)
 
 	for _, c in ipairs(CONNS) do
 		pcall(function() c:Disconnect() end)
