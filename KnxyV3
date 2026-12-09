@@ -87,7 +87,7 @@ local AURA_RANGE = 60
 local BALAS_POR_ENEMIGO = 1
 
 -- shot pacing per match size
-local KILL_DELAYS = { [1] = 0.05, [2] = 0.05, [3] = 0.05, [4] = 0.07 }
+local KILL_DELAYS = { [1] = 0.05, [2] = 0.05, [3] = 0.09, [4] = 0.11 }
 local DEFAULT_KILL_DELAY = 0.05
 
 local function matchSize(raw)
